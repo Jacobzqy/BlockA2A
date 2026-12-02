@@ -39,6 +39,15 @@ def format_sig_for_contract(sig: Signature) -> Tuple[int, int]:
     return (sig[0].n, sig[1].n)
 
 
+def make_register_proof(
+    did: str, doc_hash: bytes, controller: str, sk: SecretKey
+) -> Tuple[Tuple[int, int, int, int], Tuple[int, int]]:
+    pk = multiply(G2, sk)
+    payload = encode_packed(['string', 'bytes32', 'address'], [did, doc_hash, controller])
+    sig = sign(payload, sk, domain=b"AGC-register")
+    return format_pk_for_contract(pk), format_sig_for_contract(sig)
+
+
 @pytest.fixture(scope="module")
 def w3_and_accounts():
     w3 = Web3(HTTPProvider(GANACHE_URL))
@@ -88,13 +97,77 @@ def registered_did_for_update(agc_contract, w3_and_accounts):
     w3, accounts = w3_and_accounts
     user = accounts[1]
     did = "did:blocka2a:eeeeeeeeee"  # 10个'e'
+    doc_hash = w3.keccak(text="initial")
+    pk_coords, proof_sig = make_register_proof(did, doc_hash, user, oracle_sks[0])
     tx_hash = agc_contract.functions.register(
-        did, w3.keccak(text="initial"), "cid_update", 3
+        did, doc_hash, "cid_update", 3, pk_coords, proof_sig
     ).transact({'from': user})
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
     assert receipt.status == 1
     print("\n--- Prerequisite: DID 'did:blocka2a:eeeeeeeeee' registered for update tests ---")
     return did
+
+
+def test_register_stores_controller_and_pubkey(agc_contract, w3_and_accounts):
+    """验证注册时会记录 controller 地址与 BLS 公钥"""
+    w3, accounts = w3_and_accounts
+    user = accounts[1]
+    did = "did:blocka2a:1234567890"
+    doc_hash = w3.keccak(text="doc_ctrl")
+    pk_coords, proof_sig = make_register_proof(did, doc_hash, user, oracle_sks[0])
+
+    tx_hash = agc_contract.functions.register(
+        did, doc_hash, "cid_ctrl", 2, pk_coords, proof_sig
+    ).transact({'from': user})
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
+    assert receipt.status == 1
+
+    assert agc_contract.functions.getController(did).call() == user
+    assert agc_contract.functions.isActive(did).call() is True
+    assert tuple(agc_contract.functions.getBLSPubKey(did).call()) == pk_coords
+
+
+def test_register_fail_invalid_proof(agc_contract, w3_and_accounts):
+    """验证使用错误私钥生成的 proof 会被链上拒绝"""
+    w3, accounts = w3_and_accounts
+    user = accounts[1]
+    did = "did:blocka2a:1111111111"
+    doc_hash = w3.keccak(text="doc_bad_proof")
+    pk_coords, _ = make_register_proof(did, doc_hash, user, oracle_sks[0])
+    _, wrong_sig = make_register_proof(did, doc_hash, user, oracle_sks[1])
+
+    with pytest.raises(ContractLogicError, match="AGC: invalid registration proof"):
+        agc_contract.functions.register(
+            did, doc_hash, "cid_bad", 1, pk_coords, wrong_sig
+        ).transact({'from': user})
+
+
+def test_register_fail_front_running_different_sender(agc_contract, w3_and_accounts):
+    """验证攻击者截获 proofSig 后用自己地址抢跑注册会被链上拒绝"""
+    w3, accounts = w3_and_accounts
+    victim = accounts[1]
+    attacker = accounts[2]
+    did = "did:blocka2a:2222222222"
+    doc_hash = w3.keccak(text="doc_frontrun")
+    pk_coords, victim_proof_sig = make_register_proof(did, doc_hash, victim, oracle_sks[0])
+
+    with pytest.raises(ContractLogicError, match="AGC: invalid registration proof"):
+        agc_contract.functions.register(
+            did, doc_hash, "cid_frontrun", 1, pk_coords, victim_proof_sig
+        ).transact({'from': attacker})
+
+
+def test_register_fail_zero_pubkey(agc_contract, w3_and_accounts):
+    """验证全零 BLS 公钥会被拒绝"""
+    w3, accounts = w3_and_accounts
+    user = accounts[1]
+    did = "did:blocka2a:3333333333"
+    doc_hash = w3.keccak(text="doc_zero_pk")
+
+    with pytest.raises(ContractLogicError, match="AGC: invalid BLS public key"):
+        agc_contract.functions.register(
+            did, doc_hash, "cid_zero", 1, (0, 0, 0, 0), (0, 0)
+        ).transact({'from': user})
 
 
 # --------------------------------------------------------------------
@@ -245,8 +318,10 @@ def registered_did_for_revoke(agc_contract, w3_and_accounts):
     w3, accounts = w3_and_accounts
     user = accounts[1]
     did = "did:blocka2a:deadbeef00"
+    doc_hash = w3.keccak(text="initial_revoke")
+    pk_coords, proof_sig = make_register_proof(did, doc_hash, user, oracle_sks[0])
     tx_hash = agc_contract.functions.register(
-        did, w3.keccak(text="initial_revoke"), "cid_revoke", 2
+        did, doc_hash, "cid_revoke", 2, pk_coords, proof_sig
     ).transact({'from': user})
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
     assert receipt.status == 1

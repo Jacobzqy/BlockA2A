@@ -154,7 +154,8 @@ def main():
             capabilities=capabilities,
             policy_constraints=policy_constraints,
             proof=None,
-            required_sigs_for_update=1
+            required_sigs_for_update=1,
+            bls_private_key=bls_key_info1["private_key_int"],
         )
         tx_hash2, cid2 = client.register_did(
             did=did2,
@@ -163,7 +164,8 @@ def main():
             capabilities=capabilities,
             policy_constraints=policy_constraints,
             proof=None,
-            required_sigs_for_update=1
+            required_sigs_for_update=1,
+            bls_private_key=bls_key_info2["private_key_int"],
         )
         print(f"✅ DID 注册成功: DID1 tx_hash={tx_hash1.hex()[:20]}..., cid={cid1}")
         print(f"✅ DID 注册成功: DID2 tx_hash={tx_hash2.hex()[:20]}..., cid={cid2}")

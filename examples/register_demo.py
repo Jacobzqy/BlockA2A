@@ -156,7 +156,8 @@ def main():
             capabilities=capabilities_for_doc,
             policy_constraints=policy_constraints_for_doc,
             proof=None,  # 首次注册，proof 可以为 None
-            required_sigs_for_update=required_sigs
+            required_sigs_for_update=required_sigs,
+            bls_private_key=keys["bn256_g2"]["private_key_int"],
         )
         print("\n🎉🎉🎉 DID 注册成功！🎉🎉🎉")
         print(f"   - 链上交易哈希 (Tx Hash): {tx_hash.hex()}")

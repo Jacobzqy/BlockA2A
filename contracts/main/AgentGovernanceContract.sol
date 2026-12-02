@@ -46,6 +46,8 @@ contract AgentGovernanceContract is IAGC {
         DIDLifecycleState currentState;
         string cid;
         uint8 requiredSigsForUpdate;
+        address controller;
+        uint256[4] blsPubKey;
     }
 
 
@@ -72,11 +74,23 @@ contract AgentGovernanceContract is IAGC {
         string memory DID,
         bytes32 documentHash,
         string memory cid,
-        uint8 _requiredSigsForCapUpdate
+        uint8 _requiredSigsForCapUpdate,
+        uint256[4] memory blsPubKey,
+        uint256[2] memory proofSig
     ) external override returns (bool success) {
         require(_validDIDFormat(DID), "AGC: Invalid DID format");
         require(!_isDIDRegistered[DID], "AGC: DID already registered");
         require(_requiredSigsForCapUpdate > 0, "AGC: requiredSigsForCapUpdate must be > 0");
+        require(
+            blsPubKey[0] != 0 || blsPubKey[1] != 0 || blsPubKey[2] != 0 || blsPubKey[3] != 0,
+            "AGC: invalid BLS public key"
+        );
+
+        // Verify cryptographic proof of control bound to (DID, documentHash, msg.sender)
+        bytes memory payload = abi.encodePacked(DID, documentHash, msg.sender);
+        uint256[2] memory H = BLS.hashToPoint("AGC-register", payload);
+        (bool ok, ) = BLS.verifySingle(proofSig, blsPubKey, H);
+        require(ok, "AGC: invalid registration proof");
 
         _didEntries[DID] = DIDEntry({
             DID: DID,
@@ -85,13 +99,15 @@ contract AgentGovernanceContract is IAGC {
             timestamp: block.timestamp,
             currentState: DIDLifecycleState.Active,
             cid: cid,
-            requiredSigsForUpdate: _requiredSigsForCapUpdate
+            requiredSigsForUpdate: _requiredSigsForCapUpdate,
+            controller: msg.sender,
+            blsPubKey: blsPubKey
         });
 
         _isDIDRegistered[DID] = true;
         nonces[DID] = 1;
 
-        emit DIDCreated(DID, documentHash);
+        emit DIDCreated(DID, documentHash, msg.sender);
         return true;
     }
 
@@ -171,6 +187,24 @@ contract AgentGovernanceContract is IAGC {
     ) {
         DIDEntry storage entry = _didEntries[DID];
         return (entry.currentDocumentHash, entry.cid);
+    }
+
+    function getController(
+        string memory DID
+    ) external override didMustExist(DID) view returns (address controller) {
+        return _didEntries[DID].controller;
+    }
+
+    function isActive(
+        string memory DID
+    ) external override view returns (bool active) {
+        return _isDIDRegistered[DID] && _didEntries[DID].currentState == DIDLifecycleState.Active;
+    }
+
+    function getBLSPubKey(
+        string memory DID
+    ) external override didMustExist(DID) view returns (uint256[4] memory blsPubKey) {
+        return _didEntries[DID].blsPubKey;
     }
 
 

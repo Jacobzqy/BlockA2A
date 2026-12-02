@@ -71,10 +71,10 @@ async function main() {
   const DAC = await ethers.getContractFactory("DataAnchoringContract");
   const ILC = await ethers.getContractFactory("InteractionLogicContract");
   const agc = await AGC.deploy(_blsPubKeyList);
-  const dac = await DAC.deploy();
-  const ilc = await ILC.deploy(_blsPubKeyList, 1);
   await agc.deployed();
   console.log("Agent Governance Contract deployed to:", agc.address);
+  const dac = await DAC.deploy(agc.address);
+  const ilc = await ILC.deploy(_blsPubKeyList, 1);
   await dac.deployed();
   console.log("Data Anchoring Contract deployed to:", dac.address);
   await ilc.deployed();

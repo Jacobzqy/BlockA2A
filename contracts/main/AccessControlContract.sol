@@ -137,6 +137,7 @@ contract AccessControlContract is IACC {
         require(ok, "ACC: agg-sig verify failed");
 
         entry.policies.push(newPolicy);
+        entry.nonce += 1;
         return true;
     }
 
@@ -183,13 +184,13 @@ contract AccessControlContract is IACC {
             Policy storage p = entry.policies[i];
 
             if(p.policyType == PolicyType.TEMPORAL) {
-                TemporalPolicyLogic.TemporalParams memory tp = abi.decode(p.policyParameters, (TemporalPolicyLogic.TemporalParams));
+                TemporalPolicyLogic.TemporalParams memory tp = _decodeTemporalParams(p.policyParameters);
                 bool ok = TemporalPolicyLogic.evaluate(tp);
                 if(!ok) return false;
             } else if(p.policyType == PolicyType.DIDATTRIBUTE) {
                 if (keccak256(bytes(agentDID)) == 0) return false;
             } else if(p.policyType == PolicyType.ENVIRONMENTAL) {
-                EnvironmentalPolicyLogic.RiskLevel ep = abi.decode(p.policyParameters, (EnvironmentalPolicyLogic.RiskLevel));
+                EnvironmentalPolicyLogic.RiskLevel ep = _decodeEnvironmentalRiskLevel(p.policyParameters);
                 bool ok = EnvironmentalPolicyLogic.evaluate(systemThreatLevel, ep);
                 if(!ok) return false;
             } else {
@@ -258,6 +259,51 @@ contract AccessControlContract is IACC {
         if(h == keccak256("DIDATTRIBUTE")) return PolicyType.DIDATTRIBUTE;
         if(h == keccak256("ENVIRONMENTAL")) return PolicyType.ENVIRONMENTAL;
         revert("ACC: unknown policy type");
+    }
+
+    function _decodeEnvironmentalRiskLevel(
+        bytes memory encodedParams
+    ) internal pure returns (EnvironmentalPolicyLogic.RiskLevel) {
+        KV[] memory kvs = abi.decode(encodedParams, (KV[]));
+        for (uint256 i = 0; i < kvs.length; i++) {
+            bytes32 kHash = keccak256(bytes(kvs[i].key));
+            if (kHash == keccak256("maxRisk") || kHash == keccak256("riskLevel")) {
+                bytes32 vHash = keccak256(bytes(kvs[i].value));
+                if (vHash == keccak256("low")) return EnvironmentalPolicyLogic.RiskLevel.LOW;
+                if (vHash == keccak256("medium")) return EnvironmentalPolicyLogic.RiskLevel.MEDIUM;
+                if (vHash == keccak256("high")) return EnvironmentalPolicyLogic.RiskLevel.HIGH;
+                revert("ACC: invalid risk level");
+            }
+        }
+        revert("ACC: missing environmental risk level");
+    }
+
+    function _parseUint(string memory s) internal pure returns (uint256 result) {
+        bytes memory b = bytes(s);
+        require(b.length > 0, "ACC: empty uint string");
+        for (uint256 i = 0; i < b.length; i++) {
+            uint8 c = uint8(b[i]);
+            require(c >= 48 && c <= 57, "ACC: invalid uint string");
+            result = result * 10 + (c - 48);
+        }
+    }
+
+    function _decodeTemporalParams(
+        bytes memory encodedParams
+    ) internal pure returns (TemporalPolicyLogic.TemporalParams memory tp) {
+        KV[] memory kvs = abi.decode(encodedParams, (KV[]));
+        for (uint256 i = 0; i < kvs.length; i++) {
+            bytes32 kHash = keccak256(bytes(kvs[i].key));
+            if (kHash == keccak256("validAfter")) {
+                tp.validAfter = _parseUint(kvs[i].value);
+            } else if (kHash == keccak256("validBefore")) {
+                tp.validBefore = _parseUint(kvs[i].value);
+            } else if (kHash == keccak256("dailyStart")) {
+                tp.dailyStart = uint32(_parseUint(kvs[i].value));
+            } else if (kHash == keccak256("dailyEnd")) {
+                tp.dailyEnd = uint32(_parseUint(kvs[i].value));
+            }
+        }
     }
 
     struct VerifySigInternalParams {

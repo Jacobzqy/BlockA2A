@@ -141,7 +141,8 @@ def main():
             capabilities=capabilities,
             policy_constraints=policy_constraints,
             proof=None,
-            required_sigs_for_update=1
+            required_sigs_for_update=1,
+            bls_private_key=keys[0]["bn256_g2"]["private_key_int"],
         )
         tx_hash2, cid2 = client.register_did(
             did=did2,
@@ -150,7 +151,8 @@ def main():
             capabilities=capabilities,
             policy_constraints=policy_constraints,
             proof=None,
-            required_sigs_for_update=1
+            required_sigs_for_update=1,
+            bls_private_key=keys[1]["bn256_g2"]["private_key_int"],
         )
         print(f"✅ DID 注册成功: DID1 tx_hash={tx_hash1.hex()[:20]}..., cid={cid1}")
         print(f"✅ DID 注册成功: DID2 tx_hash={tx_hash2.hex()[:20]}..., cid={cid2}")
@@ -171,18 +173,20 @@ def main():
 
     # expiry = int((datetime.now(ZoneInfo("UTC")) + timedelta(days=10)).timestamp())
     expiry = client._w3.eth.get_block("latest")["timestamp"] + 3600
-    tx_hash, cid, data_hash = client.anchor_data(task, expiry=expiry)
+    tx_hash, cid, data_hash = client.anchor_data(task, expiry=expiry, creator_did=did1)
 
     start = time.time()
     for i in range(5):
         try:
-            data_hash_ret, cid_ret, expiry_ret, status_ret = client.get_on_chain_data(data_hash)
+            data_hash_ret, cid_ret, expiry_ret, status_ret, creator_ret, creator_did_ret = client.get_on_chain_data(data_hash)
             retrieved_data.append({
                 "source": "on_chain",
                 "data_hash": data_hash_ret.hex(),
                 "cid": cid_ret,
                 "expiry": expiry_ret,
                 "status": status_ret,
+                "creator": creator_ret,
+                "creator_did": creator_did_ret,
                 "retrieval_index": i + 1
             })
             print(f"On-chain retrieval {i + 1}: data_hash={data_hash_ret.hex()}, cid={cid_ret}")

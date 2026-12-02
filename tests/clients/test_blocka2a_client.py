@@ -25,17 +25,6 @@ import src.blocka2a.utils.bn256 as bn256
 from src.blocka2a.types import PublicKeyEntry, ServiceEntry, Capabilities, PolicyConstraints, Proof, DIDDocument, \
     BLSPubkey, BLSSignature, BLSPrivateKey, Ed25519PrivateKey, Ed25519Signature, Ed25519PublicKey, AccessToken
 
-# ------------------------------------------------------------------
-# 自动补丁：把 json.dumps(sorted_keys) → sort_keys
-@pytest.fixture(autouse=True)
-def _patch_json_sorted(monkeypatch):
-    orig = client_mod.json.dumps
-    def fixed(obj, *a, **kw):
-        if "sorted_keys" in kw:
-            kw["sort_keys"] = kw.pop("sorted_keys")
-        return orig(obj, *a, **kw)
-    monkeypatch.setattr(client_mod.json, "dumps", fixed)
-
 # 跳过 BaseClient 真正初始化
 @pytest.fixture(autouse=True)
 def _stub_baseclient(monkeypatch):
@@ -46,13 +35,14 @@ def _fake_dac():
     return types.SimpleNamespace(
         functions=types.SimpleNamespace(
             anchor=lambda *_: types.SimpleNamespace(call=lambda: None),
-            get=lambda *_: None,
+            get=lambda *_: types.SimpleNamespace(call=lambda: None),
         )
     )
 
 def _fake_ipfs():
     return types.SimpleNamespace(
         add_json=lambda *_: "cid123",
+        add_bytes=lambda *_: "cid123",
         get=lambda *_: b'{"foo":"bar"}',
     )
 
@@ -72,8 +62,16 @@ def anchor_client(monkeypatch):
 @pytest.fixture
 def verify_client(monkeypatch):
     def _get(*_):
-        return (hashlib.sha256(b'{"foo":"bar"}').digest(),
-                "cid123", int(time.time()) + 3600, "anchored")
+        return types.SimpleNamespace(
+            call=lambda: (
+                hashlib.sha256(b'{"foo":"bar"}').digest(),
+                "cid123",
+                int(time.time()) + 3600,
+                "anchored",
+                "0x0000000000000000000000000000000000000001",
+                "did:blocka2a:0123456789",
+            )
+        )
     dac = types.SimpleNamespace(functions=types.SimpleNamespace(get=_get))
     monkeypatch.setattr(BlockA2AClient, "_load_contract",
                         lambda *_a, **_kw: dac)
@@ -83,43 +81,76 @@ def verify_client(monkeypatch):
 
 # --------------------------- 测试 ----------------------------------
 def test_anchor_data_success(anchor_client):
-    tx, cid, data_hash = anchor_client.anchor_data({"foo":"bar"}, 100)
+    tx, cid, data_hash = anchor_client.anchor_data({"foo":"bar"}, 100, "did:blocka2a:0123456789")
     assert tx == b"txhash" and cid == "cid123"
+
+def test_anchor_data_empty_did(anchor_client):
+    with pytest.raises(InvalidParameterError):
+        anchor_client.anchor_data({"foo":"bar"}, 100, "")
 
 def test_anchor_data_bad_json(anchor_client):
     class Bad: pass
     with pytest.raises(LedgerError):
-        anchor_client.anchor_data(Bad(), 0)
+        anchor_client.anchor_data(Bad(), 0, "did:blocka2a:0123456789")
 
 def test_anchor_data_no_ipfs(anchor_client):
     anchor_client._ipfs = None
     with pytest.raises(NetworkError):
-        anchor_client.anchor_data({}, 0)
+        anchor_client.anchor_data({}, 0, "did:blocka2a:0123456789")
 
 def test_anchor_data_chain_error(anchor_client, monkeypatch):
     monkeypatch.setattr(BaseClient, "_send_tx",
                         lambda *_: (_ for _ in ()).throw(Exception()))
     with pytest.raises(ContractError):
-        anchor_client.anchor_data({"foo":1}, 0)
+        anchor_client.anchor_data({"foo":1}, 0, "did:blocka2a:0123456789")
 
 def test_verify_data_success(verify_client):
     assert verify_client.verify_data({"foo":"bar"})
+    assert verify_client.verify_data({"foo":"bar"}, expected_creator_did="did:blocka2a:0123456789")
+
+def test_verify_data_creator_did_mismatch(verify_client):
+    with pytest.raises(LedgerError, match="Creator DID mismatch"):
+        verify_client.verify_data({"foo":"bar"}, expected_creator_did="did:blocka2a:aaaaaaaaaa")
 
 def test_verify_data_expired(verify_client):
-    verify_client._dac.functions.get = lambda *_: (
-        hashlib.sha256(b'{"foo":"bar"}').digest(),"cid",int(time.time())-1,"anchored")
+    verify_client._dac.functions.get = lambda *_: types.SimpleNamespace(
+        call=lambda: (
+            hashlib.sha256(b'{"foo":"bar"}').digest(),
+            "cid",
+            int(time.time()) - 1,
+            "anchored",
+            "0x0000000000000000000000000000000000000001",
+            "did:blocka2a:0123456789",
+        )
+    )
     with pytest.raises(LedgerError):
         verify_client.verify_data({"foo":"bar"})
 
 def test_verify_data_bad_status(verify_client):
-    verify_client._dac.functions.get = lambda *_: (
-        hashlib.sha256(b'{"foo":"bar"}').digest(),"cid",int(time.time())+10,"X")
+    verify_client._dac.functions.get = lambda *_: types.SimpleNamespace(
+        call=lambda: (
+            hashlib.sha256(b'{"foo":"bar"}').digest(),
+            "cid",
+            int(time.time()) + 10,
+            "X",
+            "0x0000000000000000000000000000000000000001",
+            "did:blocka2a:0123456789",
+        )
+    )
     with pytest.raises(LedgerError):
         verify_client.verify_data({"foo":"bar"})
 
 def test_verify_data_mismatch(verify_client):
-    verify_client._dac.functions.get = lambda *_: (
-        b"bad","cid",int(time.time())+10,"anchored")
+    verify_client._dac.functions.get = lambda *_: types.SimpleNamespace(
+        call=lambda: (
+            b"bad",
+            "cid",
+            int(time.time()) + 10,
+            "anchored",
+            "0x0000000000000000000000000000000000000001",
+            "did:blocka2a:0123456789",
+        )
+    )
     with pytest.raises(LedgerError):
         verify_client.verify_data({"foo":"bar"})
 
@@ -247,3 +278,98 @@ def test_request_resource_tx_fail(req_client, monkeypatch):
                         lambda *_: (_ for _ in ()).throw(Exception()))
     with pytest.raises(ContractError):
         req_client.request_resource("d","r","a")
+
+
+# ------------------- register_did & verify DID binding -------------
+def test_register_did_rejects_mismatched_did(monkeypatch):
+    monkeypatch.setattr(BlockA2AClient, "_load_contract", lambda *_: _fake_dac())
+    c = BlockA2AClient("rpc", "acc", "ilc", "agc", "dac")
+    c._acct = types.SimpleNamespace(address="0x0000000000000000000000000000000000000001")
+    c._ipfs = _fake_ipfs()
+
+    pks = [PublicKeyEntry(id="did:blocka2a:eeeeeeeeee#keys-1", type="Ed25519VerificationKey2020", publicKeyMultibase="zKey1")]
+    svcs = [ServiceEntry(id="s1", type="AgentEndpoint", serviceEndpoint="https://example.com")]
+    caps = Capabilities(supportedModels=["gpt-4"], maxComputeTime="5s", permissions=["read"])
+    policy = PolicyConstraints(allowed_interaction_hours="09:00-18:00", max_data_size="10MB")
+
+    with pytest.raises(IdentityError, match="does not match public keys"):
+        c.register_did(
+            did="did:blocka2a:eeeeeeeeee",
+            public_keys=pks,
+            services=svcs,
+            capabilities=caps,
+            policy_constraints=policy,
+            required_sigs_for_update=1,
+            bls_private_key=42,
+        )
+
+
+def test_register_did_success_and_signs_proof(monkeypatch):
+    captured = {}
+
+    class FakeAGC:
+        functions = types.SimpleNamespace(register=lambda *a: None)
+
+    monkeypatch.setattr(BlockA2AClient, "_load_contract", lambda *_: FakeAGC())
+    c = BlockA2AClient("rpc", "acc", "ilc", "agc", "dac")
+    c._acct = types.SimpleNamespace(address="0x0000000000000000000000000000000000000001")
+    c._ipfs = _fake_ipfs()
+
+    def _capture_send_tx(self, fn, *args):
+        captured["args"] = args
+        return b"reg_tx"
+
+    monkeypatch.setattr(BaseClient, "_send_tx", _capture_send_tx)
+
+    pks = [PublicKeyEntry(id="k1", type="Ed25519VerificationKey2020", publicKeyMultibase="zKey1")]
+    did = BlockA2AClient.generate_did(["zKey1"])
+    svcs = [ServiceEntry(id="s1", type="AgentEndpoint", serviceEndpoint="https://example.com")]
+    caps = Capabilities(supportedModels=["gpt-4"], maxComputeTime="5s", permissions=["read"])
+    policy = PolicyConstraints(allowed_interaction_hours="09:00-18:00", max_data_size="10MB")
+
+    tx, cid = c.register_did(
+        did=did,
+        public_keys=pks,
+        services=svcs,
+        capabilities=caps,
+        policy_constraints=policy,
+        required_sigs_for_update=2,
+        bls_private_key=42,
+    )
+    assert tx == b"reg_tx"
+    assert cid == "cid123"
+    # register(did, doc_hash, cid, required_sigs, bls_pubkey_coords, proof_sig_coords)
+    assert len(captured["args"]) == 6
+    assert captured["args"][0] == did
+    assert len(captured["args"][4]) == 4
+    assert len(captured["args"][5]) == 2
+
+
+def test_verify_rejects_mismatched_did_keys(monkeypatch):
+    doc = {
+        "id": "did:blocka2a:eeeeeeeeee",
+        "publicKey": [{"id": "did:blocka2a:eeeeeeeeee#keys-1", "type": "Ed25519VerificationKey2020", "publicKeyMultibase": "zAttackerKey"}],
+        "service": [{"id": "s1", "type": "AgentEndpoint", "serviceEndpoint": "https://example.com"}],
+        "capabilities": {"supportedModels": ["gpt-4"], "maxComputeTime": "5s", "permissions": ["read"]},
+        "policy_constraints": {"allowed_interaction_hours": "09:00-18:00", "max_data_size": "10MB"},
+    }
+    raw_doc = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode()
+    doc_hash = hashlib.sha256(raw_doc).digest()
+
+    fake_agc = types.SimpleNamespace(
+        functions=types.SimpleNamespace(
+            resolve=lambda _did: types.SimpleNamespace(call=lambda: (doc_hash, "cid_doc"))
+        )
+    )
+    monkeypatch.setattr(BlockA2AClient, "_load_contract", lambda *_: fake_agc)
+    c = BlockA2AClient("rpc", "acc", "ilc", "agc", "dac")
+    c._ipfs = types.SimpleNamespace(get=lambda _cid: raw_doc)
+
+    proof = Proof(
+        type="Ed25519Signature2020",
+        created="2026-01-01T00:00:00Z",
+        verificationMethod="did:blocka2a:eeeeeeeeee#keys-1",
+        proofValue="zDummySig",
+    )
+    with pytest.raises(IdentityError, match="does not match public keys in DIDDocument"):
+        c.verify("did:blocka2a:eeeeeeeeee", proof, b"hello")

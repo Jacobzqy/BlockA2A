@@ -118,6 +118,7 @@ class TaskInitiator(BaseClient):
                 cid,
                 deadline,
                 "initiated",
+                self._initiator,
             )
             end = time.time()
             print(f"task on-chain anchoring {end - start:.6f} s")

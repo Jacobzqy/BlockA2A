@@ -6,6 +6,7 @@ import multibase
 
 # from Crypto.SelfTest.Protocol.test_ecdh import public_key
 
+from eth_abi.packed import encode_packed
 from py_ecc.bls.g2_primitives import pubkey_to_G1
 from web3 import Web3
 from web3.types import HexBytes
@@ -121,22 +122,28 @@ class BlockA2AClient(BaseClient):
         except Exception as e:
             raise IdentityError(f"Unexpected error during signature verification: {e}") from e
 
-    def anchor_data(self, payload: Any, expiry: int) -> Tuple[bytes, str, bytes]:
+    def anchor_data(self, payload: Any, expiry: int, creator_did: str) -> Tuple[bytes, str, bytes]:
         """
-        Anchor arbitrary payload on-chain with a user-specified expiry timestamp.
+        Anchor arbitrary payload on-chain with a user-specified expiry timestamp
+        and verified creator DID.
 
         Args:
             payload: JSON-serializable data to anchor.
             expiry: Unix timestamp (seconds) when the anchor expires.
+            creator_did: Active DID controlled by this client's EOA.
 
         Returns:
-            A tuple of (transaction_hash, cid).
+            A tuple of (transaction_hash, cid, data_hash).
 
         Raises:
-            InvalidParameterError: If payload serialization fails.
+            InvalidParameterError: If creator_did is empty.
+            LedgerError: If payload serialization fails.
             NetworkError: If IPFS client is uninitialized or upload fails.
             ContractError: If the on-chain anchor transaction fails.
         """
+        if not creator_did:
+            raise InvalidParameterError("creator_did must be provided")
+
         try:
             payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
         except Exception as e:
@@ -157,7 +164,8 @@ class BlockA2AClient(BaseClient):
                 data_hash,
                 cid,
                 expiry,
-                "anchored"
+                "anchored",
+                creator_did,
             )
         except Exception as e:
             raise ContractError(f"anchor tx failed: {e}") from e
@@ -167,32 +175,33 @@ class BlockA2AClient(BaseClient):
     def get_off_chain_data(self, cid: str) -> Any:
         return self._ipfs.get_json(cid)
     
-    def get_on_chain_data(self, data_hash: bytes) -> Tuple[bytes, str, int, str]:
+    def get_on_chain_data(self, data_hash: bytes) -> Tuple[bytes, str, int, str, str, str]:
         return self._dac.functions.get(data_hash).call()
 
-    def verify_data(self, payload: Any) -> bool:
+    def verify_data(self, payload: Any, expected_creator_did: Optional[str] = None) -> bool:
         """
         Verify that the given payload was anchored, is not expired, and integrity intact.
 
         Args:
             payload: The original JSON-serializable data.
+            expected_creator_did: Optional DID expected to have anchored the record.
 
         Returns:
             True if the anchor exists, has not expired, and the hash matches.
 
         Raises:
-            LedgerError: If anchor is expired or status unexpected.
+            LedgerError: If anchor is expired, status unexpected, or creator DID mismatches.
             ContractError: If on-chain retrieval fails.
         """
-        payload_json = json.dumps(payload, separators=(",", ":"), sorted_keys=True)
+        payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
         data_hash = hashlib.sha256(payload_json.encode()).digest()
 
         try:
-            record: tuple[bytes, str, int, str] = self._dac.functions.get(data_hash)
+            record: Tuple[bytes, str, int, str, str, str] = self._dac.functions.get(data_hash).call()
         except Exception as e:
             raise ContractError(f"get call failed: {e}") from e
 
-        onchain_hash, cid, expiry, status = record
+        onchain_hash, cid, expiry, status, creator, creator_did = record
         now = int(time.time())
 
         if now > expiry:
@@ -201,6 +210,10 @@ class BlockA2AClient(BaseClient):
             raise LedgerError(f"Unexpected status: {status}")
         if onchain_hash != data_hash:
             raise LedgerError("Integrity check failed: on-chain hash mismatch")
+        if expected_creator_did is not None and creator_did != expected_creator_did:
+            raise LedgerError(
+                f"Creator DID mismatch: expected '{expected_creator_did}', got '{creator_did}'"
+            )
 
         return True
 
@@ -242,26 +255,29 @@ class BlockA2AClient(BaseClient):
         capabilities: Capabilities,
         policy_constraints: PolicyConstraints,
         proof: Optional[Proof] = None,
-        required_sigs_for_update: int
+        required_sigs_for_update: int,
+        bls_private_key: int,
     ) -> Tuple[bytes, str]:
         """
-        Register a new DIDDocument on-chain and upload it to IPFS.
+        Register a new DIDDocument on-chain with cryptographic proof of control
+        and upload it to IPFS.
 
         Args:
-            did: The DID string to register.
+            did: The DID string to register (must match generate_did(public_keys)).
             public_keys: List of PublicKeyEntry, including Ed25519 and BLS keys.
             services: List of ServiceEntry for the DID document.
             capabilities: Capabilities object.
             policy_constraints: PolicyConstraints object.
             proof: Optional Proof, signed by one of the Ed25519 keys.
             required_sigs_for_update: Minimum number of BLS signatures required for updates.
+            bls_private_key: BN256 private key (int) used to generate on-chain proof of control.
 
         Returns:
             A tuple of (transaction_hash, cid).
 
         Raises:
             InvalidParameterError: On bad input.
-            IdentityError: If proof verification fails.
+            IdentityError: If DID binding, account, or proof verification fails.
             ContractError: If on-chain call fails.
             NetworkError: If IPFS upload fails.
         """
@@ -272,14 +288,26 @@ class BlockA2AClient(BaseClient):
         if not public_keys:
             raise InvalidParameterError("public_keys list cannot be empty")
 
+        if not isinstance(bls_private_key, int) or bls_private_key <= 0:
+            raise InvalidParameterError("bls_private_key must be a positive integer")
+
+        if not self._acct:
+            raise IdentityError("Private key required for on-chain DID registration")
+
+        expected_did = self.generate_did([key.publicKeyMultibase for key in public_keys])
+        if did != expected_did:
+            raise IdentityError(
+                f"DID '{did}' does not match public keys (expected '{expected_did}')"
+            )
+
         if proof is not None:
-            signer_public_key_entry = next((key for key in public_keys if key.id == proof.verification_method), None)
+            signer_public_key_entry = next((key for key in public_keys if key.id == proof.verificationMethod), None)
 
             if not signer_public_key_entry:
                 raise IdentityError(
-                    f"在 DID 文档中未找到 ID 为 '{proof.verification_method}' 的公钥，无法验证 proof。"
+                    f"在 DID 文档中未找到 ID 为 '{proof.verificationMethod}' 的公钥，无法验证 proof。"
                 )
-            pubkey = crypto.multibase_to_raw_public_key(signer_public_key_entry.public_key)
+            pubkey = crypto.multibase_to_raw_public_key(signer_public_key_entry.publicKeyMultibase)
 
             document_for_verify = DIDDocument(
                 id=did,
@@ -302,28 +330,32 @@ class BlockA2AClient(BaseClient):
             proof = proof
         )
 
-        # Compute SHA-256 of the canonical JSON
-        # doc_byes = document.to_json().encode()
-        # doc_hash = hashlib.sha256(doc_byes).digest()
-
         doc_dict = document.dict(exclude_none=True)
         doc_s = json.dumps(doc_dict, separators=(",", ":"), sort_keys=True)
         doc_bytes = doc_s.encode()
         doc_hash = hashlib.sha256(doc_bytes).digest()
 
-        # print(f"DEBUG: register_did doc_hash: {doc_hash.hex()}")
-        # print(f"DEBUG: register_did JSON:{type(doc_s)} {doc_s}")
+        # Generate on-chain BLS proof of control bound to (did, doc_hash, controller address)
+        sk = bn256.SecretKey(bls_private_key)
+        pk = bn256.multiply(bn256.G2, sk)
+        bls_pubkey_coords = [
+            int(pk[0].coeffs[0].n),
+            int(pk[0].coeffs[1].n),
+            int(pk[1].coeffs[0].n),
+            int(pk[1].coeffs[1].n),
+        ]
+        reg_payload = encode_packed(
+            ["string", "bytes32", "address"],
+            [did, doc_hash, self._acct.address],
+        )
+        reg_sig = bn256.sign(reg_payload, sk, domain=b"AGC-register")
+        proof_sig_coords = [int(reg_sig[0].n), int(reg_sig[1].n)]
 
         # Upload full document to IPFS
         start = time.time()       # EVALUATION: DID Registration off-chain DID document storage
-        # cid = self._ipfs.add_json(document.to_json())
-        # cid = self._ipfs.add_json(doc_s)
         cid = self._ipfs.add_bytes(doc_bytes)
         end = time.time()
         print(f"off-chain DID document storage {(end - start):.6f} s")
-
-        # print(f"DEBUG: register_did CID: {cid}")
-
 
         # On-chain register
         start = time.time()  # EVALUATION: DID Registration on-chain hash anchoring
@@ -333,6 +365,8 @@ class BlockA2AClient(BaseClient):
             doc_hash,
             cid,
             required_sigs_for_update,
+            bls_pubkey_coords,
+            proof_sig_coords,
         )
         end = time.time()
         print(f"on-chain hash anchoring {(end - start):.6f} s")
@@ -403,6 +437,11 @@ class BlockA2AClient(BaseClient):
             raise IdentityError(f"Failed to parse DIDDocument: {e}") from e
 
         public_keys = document.publicKey
+        expected_did = self.generate_did([key.publicKeyMultibase for key in public_keys])
+        if did != expected_did:
+            raise IdentityError(
+                f"DID '{did}' does not match public keys in DIDDocument (expected '{expected_did}')"
+            )
         # print(f"public keys: {public_keys}")
         signer_public_key_entry = next((key for key in public_keys if key.id == proof.verificationMethod), None)
 

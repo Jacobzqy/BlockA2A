@@ -15,10 +15,12 @@ interface IAGC {
      * @dev Emitted when a new DID is created.
      * @param DID The Decentralized Identifier (e.g., "did:blocka2a:xxxxx").
      * @param documentHash The initial hash of the DID document.
+     * @param controller The address that registered and controls the DID.
      */
     event DIDCreated(
         string indexed DID,
-        bytes32 indexed documentHash
+        bytes32 indexed documentHash,
+        address indexed controller
     );
 
     /**
@@ -45,7 +47,9 @@ interface IAGC {
         string        memory DID,
         bytes32       documentHash,
         string memory cid,
-        uint8         _requiredSigsForCapUpdate
+        uint8         _requiredSigsForCapUpdate,
+        uint256[4]    memory blsPubKey,
+        uint256[2]    memory proofSig
     ) external returns (bool success);
 
     /**
@@ -88,4 +92,25 @@ interface IAGC {
     function resolve(
         string memory DID
     ) external view returns (bytes32 documentHash, string memory cid);
+
+    /**
+     * @notice Returns the on-chain controller address bound to a DID.
+     */
+    function getController(
+        string memory DID
+    ) external view returns (address controller);
+
+    /**
+     * @notice Returns whether a DID is registered and currently active.
+     */
+    function isActive(
+        string memory DID
+    ) external view returns (bool active);
+
+    /**
+     * @notice Returns the BN256 G2 public key registered for a DID.
+     */
+    function getBLSPubKey(
+        string memory DID
+    ) external view returns (uint256[4] memory blsPubKey);
 }

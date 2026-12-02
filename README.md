@@ -409,6 +409,12 @@ coords = crypto.bn256_g2_pubkey_to_coords(pk_hex)
 print(f"G2 Public Key Coordinates for Solidity: {coords}")
 ```
 
+## 🔒 Security & Implementation Notes
+
+-   **On-Chain Proof of Control (`AgentGovernanceContract.register`)**: DID registration requires a BN256 BLS signature over `(DID, documentHash, msg.sender)` under domain `"AGC-register"`. The contract verifies the proof on-chain and records the registering `controller` address and BLS public key, preventing unauthenticated registration and mempool front-running. Both `BlockA2AClient.register_did()` and `BlockA2AClient.verify()` also enforce that the DID matches the hash derived from the DID document's public keys.
+-   **Creator Attribution & Access Control (`DataAnchoringContract.anchor`)**: `DataAnchoringContract` is linked to `AgentGovernanceContract` at deployment. Every `anchor()` call requires an active `creatorDID` whose registered on-chain controller matches `msg.sender`, and records both `creator` and `creatorDID` in the on-chain anchor record and `DataAnchored` event.
+-   **Research Prototype Scope**: This repository is a research prototype accompanying the BlockA2A paper. Some components (such as the fixed 5-key oracle committee in `AGC`/`DAC`/`ILC` and 10-hex-character DID suffixes) are simplified for reproducible local benchmarking and should be hardened (e.g., longer DID digests and dynamic validator sets) before any production deployment.
+
 ## ✍️ Citation
 
 Please cite our paper if the codebase/documentation/examples in this repo are helpful to you!

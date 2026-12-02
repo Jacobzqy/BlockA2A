@@ -23,7 +23,7 @@ class FakeIPFS:
         return "fakecid"
 
 class FakeFuncs:
-    def anchor(self, data_hash, cid, deadline, status):
+    def anchor(self, data_hash, cid, deadline, status, creator_did):
         # placeholder for function call object
         return "function_call"
 

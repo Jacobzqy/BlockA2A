@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import "../interfaces/IAGC.sol";
 import "../lib/BLS.sol";
 import "../lib/BN256G2.sol";
 
 /// @title Data Anchoring Contract with BLS Threshold Updates
 /// @notice Anchors off-chain data to IPFS, then allows status updates
 ///         only when a valid BLS threshold signature is provided.
-/// @dev    BLS public keys are hardcoded at deployment; update uses all keys.
+/// @dev    Requires callers of anchor() to be the active on-chain controller
+///         of the claimed creatorDID in AgentGovernanceContract.
 contract DataAnchoringContract {
+    IAGC public immutable agc;
+
+    constructor(address _agcAddress) {
+        require(_agcAddress != address(0), "DAC: invalid AGC address");
+        agc = IAGC(_agcAddress);
+    }
     uint256[4][5] internal _blsPubKeyList = [
         /* key-1 */
         [
@@ -49,10 +57,12 @@ contract DataAnchoringContract {
 
     /// @dev Anchor record structure
     struct Record {
-        bytes32 dataHash;  // SHA-256 digest
-        string  cid;       // IPFS CID
-        uint256 expiry;    // Expiration timestamp
-        string  status;    // Status string
+        bytes32 dataHash;   // SHA-256 digest
+        string  cid;        // IPFS CID
+        uint256 expiry;     // Expiration timestamp
+        string  status;     // Status string
+        address creator;    // msg.sender who anchored this record
+        string  creatorDID; // Verified active DID of the creator
     }
 
     /// @dev Mapping from dataHash to its Record
@@ -63,7 +73,9 @@ contract DataAnchoringContract {
         bytes32   dataHash,
         string    cid,
         uint256   expiry,
-        string    status
+        string    status,
+        address indexed creator,
+        string    creatorDID
     );
 
     /// @notice Emitted when an anchor record is updated
@@ -91,12 +103,17 @@ contract DataAnchoringContract {
     /// @param cid IPFS CID where the data is stored
     /// @param expiry Expiration timestamp for this anchor
     /// @param status Initial status label
+    /// @param creatorDID Active DID controlled by msg.sender
     function anchor(
         bytes32 dataHash,
         string calldata cid,
         uint256 expiry,
-        string calldata status
+        string calldata status,
+        string calldata creatorDID
     ) external {
+        require(bytes(creatorDID).length > 0, "DAC: empty creatorDID");
+        require(agc.isActive(creatorDID), "DAC: creator DID not active");
+        require(agc.getController(creatorDID) == msg.sender, "DAC: caller is not DID controller");
         require(dataHash != bytes32(0), "DAC: zero dataHash");
         require(bytes(cid).length > 0,    "DAC: empty CID");
         require(expiry > block.timestamp, "DAC: expiry must be future");
@@ -104,12 +121,14 @@ contract DataAnchoringContract {
         Record storage rec = records[dataHash];
         require(rec.dataHash == bytes32(0), "DAC: already anchored");
 
-        rec.dataHash = dataHash;
-        rec.cid      = cid;
-        rec.expiry   = expiry;
-        rec.status   = status;
+        rec.dataHash   = dataHash;
+        rec.cid        = cid;
+        rec.expiry     = expiry;
+        rec.status     = status;
+        rec.creator    = msg.sender;
+        rec.creatorDID = creatorDID;
 
-        emit DataAnchored(dataHash, cid, expiry, status);
+        emit DataAnchored(dataHash, cid, expiry, status, msg.sender, creatorDID);
     }
 
     /// @notice Update the status of an existing anchor using BLS signature
@@ -156,6 +175,8 @@ contract DataAnchoringContract {
     /// @return cid_ The IPFS CID
     /// @return expiry_ The expiration timestamp
     /// @return status_ The current status string
+    /// @return creator_ The address that anchored the record
+    /// @return creatorDID_ The verified DID that anchored the record
     function get(bytes32 dataHash)
         external
         view
@@ -163,11 +184,13 @@ contract DataAnchoringContract {
             bytes32 dataHash_,
             string memory cid_,
             uint256 expiry_,
-            string memory status_
+            string memory status_,
+            address creator_,
+            string memory creatorDID_
         )
     {
         Record storage rec = records[dataHash];
         require(rec.dataHash != bytes32(0), "DAC: not anchored");
-        return (rec.dataHash, rec.cid, rec.expiry, rec.status);
+        return (rec.dataHash, rec.cid, rec.expiry, rec.status, rec.creator, rec.creatorDID);
     }
 }

@@ -4,7 +4,7 @@ import os
 import time
 from web3 import Web3, HTTPProvider
 from web3.exceptions import ContractLogicError
-from solcx import compile_files, install_solc
+from solcx import compile_files, install_solc, link_code
 from typing import List, Tuple
 from eth_abi.packed import encode_packed
 
@@ -65,36 +65,58 @@ def w3_and_accounts():
 
 @pytest.fixture(scope="module")
 def compiled_contract():
-    """编译合约"""
+    """编译主合约及其依赖的外部库"""
     install_solc(SOLC_VERSION)
     compiled_sol = compile_files(
-        [CONTRACT_PATH], allow_paths=ALLOWED_PATHS, solc_version=SOLC_VERSION,
-        optimize=True, optimize_runs=200, via_ir=True
+        [
+            CONTRACT_PATH,
+            "contracts/lib/EnvironmentalPolicyLogic.sol",
+            "contracts/lib/TemporalPolicyLogic.sol",
+        ],
+        allow_paths=ALLOWED_PATHS,
+        solc_version=SOLC_VERSION,
+        optimize=True,
+        optimize_runs=200,
+        via_ir=True,
     )
-    # print("\n===== 所有编译结果 =====")
-    # for key in compiled_sol.keys():
-    #     print(key)  # 打印所有可用的合约键
-    # print("=====================")
-    # print(CONTRACT_PATH)
-    return compiled_sol[f'{CONTRACT_PATH}:AccessControlContract']
+    return compiled_sol
 
 
 @pytest.fixture(scope="function")
 def acc_contract(compiled_contract, w3_and_accounts):
-    """部署一个新的 ACC 合约实例"""
+    """部署外部库并链接后部署一个新的 ACC 合约实例"""
     w3, accounts = w3_and_accounts
     deployer = accounts[0]
 
-    bytecode_from_compiler = compiled_contract['bin']
-    clean_bytecode = '0x' + "".join(re.findall(r'[0-9a-fA-F]+', bytecode_from_compiler))
+    env_key = "contracts/lib/EnvironmentalPolicyLogic.sol:EnvironmentalPolicyLogic"
+    tmp_key = "contracts/lib/TemporalPolicyLogic.sol:TemporalPolicyLogic"
+    acc_key = f"{CONTRACT_PATH}:AccessControlContract"
 
-    Contract = w3.eth.contract(abi=compiled_contract['abi'], bytecode=clean_bytecode)
+    env_lib = w3.eth.contract(
+        abi=compiled_contract[env_key]["abi"],
+        bytecode=compiled_contract[env_key]["bin"],
+    )
+    env_tx = env_lib.constructor().transact({"from": deployer})
+    env_addr = w3.eth.wait_for_transaction_receipt(env_tx)["contractAddress"]
 
-    tx_hash = Contract.constructor().transact({'from': deployer})
+    tmp_lib = w3.eth.contract(
+        abi=compiled_contract[tmp_key]["abi"],
+        bytecode=compiled_contract[tmp_key]["bin"],
+    )
+    tmp_tx = tmp_lib.constructor().transact({"from": deployer})
+    tmp_addr = w3.eth.wait_for_transaction_receipt(tmp_tx)["contractAddress"]
 
+    linked_bytecode = link_code(
+        compiled_contract[acc_key]["bin"],
+        {env_key: env_addr, tmp_key: tmp_addr},
+        solc_version=SOLC_VERSION,
+    )
+
+    Contract = w3.eth.contract(abi=compiled_contract[acc_key]["abi"], bytecode=linked_bytecode)
+    tx_hash = Contract.constructor().transact({"from": deployer})
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
     print(f"\n--- 合约已部署在: {receipt['contractAddress']} ---")
-    return w3.eth.contract(address=receipt['contractAddress'], abi=compiled_contract['abi'])
+    return w3.eth.contract(address=receipt["contractAddress"], abi=compiled_contract[acc_key]["abi"])
 
 
 # --------------------------------------------------------------------
@@ -184,8 +206,7 @@ def test_full_lifecycle_final_attempt(acc_contract, w3_and_accounts):
     print("\n步骤 4: 注销第一个策略 (DIDATTRIBUTE)")
 
     # 准备签名
-    entry_before_remove = acc_contract.functions._policies(policy_key).call()
-    nonce_before_remove = entry_before_remove[1]
+    nonce_before_remove = acc_contract.functions.getPolicyNonce(resource_id, action_id).call()
 
     # 这次，我们要移除的策略的 policyParameters 是空数组 `[]`
     # 我们需要正确地计算它的哈希
